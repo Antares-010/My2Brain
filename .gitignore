@@ -1,0 +1,26 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Local secrets & user data vault
+.env
+.env.*
+!.env.example
+settings.json
+My2Brain_Data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite*
+*.log
+*.tsbuildinfo
+.DS_Store
+backend_requirements.lock
