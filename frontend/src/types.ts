@@ -32,6 +32,7 @@ export interface DateEvent {
   event_type: string;
   calendar_type: "solar" | "lunar";
   event_date: string;
+  is_leap_month?: boolean;
   recurrence: "none" | "yearly" | "monthly" | "weekly";
   remind_before_days: number[];
   notes: string;
@@ -130,6 +131,7 @@ export interface DashboardData {
     event_type: string;
     calendar_type: "solar" | "lunar";
     original_date: string;
+    is_leap_month?: boolean;
     next_solar_date: string;
     days_left: number;
     recurrence: string;
@@ -260,5 +262,6 @@ export interface ReclassifySuggestion {
   suggested_domain: string;
   sensitivity: Sensitivity;
   confidence: number;
+  reason?: string;
   summary: string;
 }

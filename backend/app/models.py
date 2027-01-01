@@ -4,7 +4,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 SensitivityLevel = Literal["normal", "private"]
-DocStatus = Literal["active", "review", "trash"]
+DocStatus = Literal["active", "review", "trash", "pending_purge"]
 CalendarType = Literal["solar", "lunar"]
 RecurrenceType = Literal["none", "yearly", "monthly", "weekly"]
 TaskStatus = Literal["todo", "doing", "done", "blocked"]
@@ -58,7 +58,8 @@ class DateEventIn(BaseModel):
     title: str
     event_type: str = Field(default="reminder")  # birthday, anniversary, memorial, expiry, appointment, reminder
     calendar_type: CalendarType = Field(default="solar")
-    event_date: str  # YYYY-MM-DD
+    event_date: str  # YYYY-MM-DD (với Âm lịch: lưu ngày/tháng Âm lịch gốc)
+    is_leap_month: bool = Field(default=False)
     recurrence: RecurrenceType = Field(default="none")
     remind_before_days: list[int] = Field(default_factory=lambda: [7, 1])
     notes: str = ""

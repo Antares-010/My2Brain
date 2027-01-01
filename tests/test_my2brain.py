@@ -229,11 +229,111 @@ def test_multiformat_file_ingestion_and_full_crud_lifecycle(client: TestClient):
 
 
 def test_lunar_calendar_conversion():
-    # Kiểm tra chuyển đổi Âm lịch -> Dương lịch kế tiếp
+    from backend.app.lunar_vn import lunar_to_solar_vn, solar_to_lunar_vn
+
+    # Kiểm tra Tết Nguyên Đán chuẩn Việt Nam UTC+7: Mùng 1 Tết 2025 = 29/01/2025, 2027 = 06/02/2027
+    assert lunar_to_solar_vn(1, 1, 2025) == date(2025, 1, 29)
+    assert lunar_to_solar_vn(1, 1, 2027) == date(2027, 2, 6)
+    assert solar_to_lunar_vn(6, 2, 2027) == (1, 1, 2027, False)
+
+    # Kiểm tra tháng nhuận: Năm 2025 có tháng 6 nhuận (âm lịch)
+    m6_regular = lunar_to_solar_vn(15, 6, 2025, is_leap_month=False)
+    m6_leap = lunar_to_solar_vn(15, 6, 2025, is_leap_month=True)
+    assert 29 <= (m6_leap - m6_regular).days <= 30
+
+    # Kiểm tra sự kiện âm lịch lặp hàng năm
     nxt = next_occurrence_for_event("2027-08-15", calendar_type="lunar", recurrence="yearly", ref_date=date(2027, 1, 1))
     assert nxt is not None
     assert nxt.year == 2027
     assert nxt.month in (9, 10)
+
+
+def test_five_security_and_architecture_hardening(client: TestClient):
+    import os
+    import stat
+    from backend.app.scheduler import build_daily_digest_text
+
+    # 1. Bảo mật bản tin Telegram: KHÔNG lộ tiêu đề sự kiện Private 🔒
+    priv_doc = client.post(
+        "/api/ingest/text",
+        json={
+            "title": "Hạn đóng thuế bí mật Private-XYZ",
+            "content": "Đóng thuế nhà đất hạn ngày 05/01/2027.",
+            "primary_domain": "07_finance_legal",
+            "sensitivity": "private",
+        },
+    ).json()
+    client.patch(
+        f"/api/documents/{priv_doc['id']}",
+        json={
+            "date_events": [
+                {
+                    "title": "BÍ MẬT ĐÓNG THUẾ PRIVATE-XYZ",
+                    "event_type": "expiry",
+                    "calendar_type": "solar",
+                    "event_date": "2027-01-05",
+                    "is_leap_month": False,
+                    "recurrence": "none",
+                    "remind_before_days": [7, 1],
+                    "notes": "",
+                }
+            ]
+        },
+    )
+    desktop_digest = build_daily_digest_text(client.app.state.db, include_private=True)
+    telegram_digest = build_daily_digest_text(client.app.state.db, include_private=False)
+    assert "BÍ MẬT ĐÓNG THUẾ PRIVATE-XYZ" in desktop_digest
+    assert "BÍ MẬT ĐÓNG THUẾ PRIVATE-XYZ" not in telegram_digest
+    assert "Private sắp đến hạn" in telegram_digest
+
+    # 2. Read-Only Obsidian Vault Mirror (Hướng A: file quyền 0444 + banner cảnh báo + Rebuild API)
+    md_path = client.app.state.vault.resolve_data_path(priv_doc["markdown_path"])
+    assert md_path and md_path.exists()
+    mode = stat.S_IMODE(os.stat(md_path).st_mode)
+    assert mode == 0o444
+    assert "CHỈ ĐỌC (Read-Only Mirror)" in md_path.read_text(encoding="utf-8")
+    rb = client.post("/api/vault/rebuild")
+    assert rb.status_code == 200
+    assert rb.json()["rebuilt_count"] >= 1
+
+    # 3. Two-Stage Reclassify Filtering (Lọc 2 tầng)
+    new_dom = client.post(
+        "/api/domains",
+        json={
+            "name": "Chăm sóc Xe cộ",
+            "ai_description": "Bảo dưỡng xe máy, thay nhớt, đăng kiểm, bảo hiểm xe.",
+            "examples": ["Thay nhớt xe máy định kỳ", "Gia hạn bảo hiểm xe máy"],
+            "default_sensitivity": "normal",
+        },
+    ).json()
+    client.post(
+        "/api/ingest/text",
+        json={
+            "title": "Thay nhớt xe máy Honda",
+            "content": "Thay nhớt xe máy định kỳ ở tiệm đầu ngõ hết 150k.",
+            "primary_domain": "05_knowledge",
+            "sensitivity": "normal",
+        },
+    )
+    preview = client.post(f"/api/domains/{new_dom['slug']}/reclassify-preview")
+    assert preview.status_code == 200
+    pdata = preview.json()
+    assert pdata["stage1_candidates_scanned"] >= 1
+    assert any("nhớt" in s["title"].lower() for s in pdata["suggestions"])
+
+    # 4. Pending Purge Worker: đánh dấu pending_purge -> ẩn ngay khỏi Search/API -> Worker dọn sạch đĩa + DB
+    db = client.app.state.db
+    assert db.request_purge_document(priv_doc["id"], delete_raw_file=True) is True
+    # Đã ẩn hoàn toàn ngay lập tức (không bao giờ trả về dữ liệu ma)
+    assert client.get(f"/api/documents/{priv_doc['id']}").status_code == 404
+    # Nhưng hàng đợi pending_purge vẫn tồn tại cho đến khi worker chạy xong
+    still_queued = db.get_document(priv_doc["id"], include_pending_purge=True)
+    assert still_queued is not None and still_queued["status"] == "pending_purge"
+    # Chạy Purge Worker -> dọn sạch file đĩa và xóa dòng SQLite
+    worker_res = client.post("/api/system/purge-now").json()
+    assert worker_res["purged"] >= 1
+    assert db.get_document(priv_doc["id"], include_pending_purge=True) is None
+    assert not md_path.exists()
 
 
 def test_timetable_weekday_query_and_reanalyze(client: TestClient):

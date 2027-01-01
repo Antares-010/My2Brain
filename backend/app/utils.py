@@ -6,10 +6,7 @@ import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-try:
-    from lunardate import LunarDate
-except ImportError:
-    LunarDate = None  # type: ignore[assignment]
+from .lunar_vn import lunar_to_solar_vn
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -165,26 +162,27 @@ def next_occurrence_for_event(
     calendar_type: str = "solar",
     recurrence: str = "none",
     ref_date: date | None = None,
+    is_leap_month: bool = False,
 ) -> date | None:
-    """Tính ngày Dương lịch kế tiếp của một sự kiện (hỗ trợ cả Dương lịch và Âm lịch)."""
+    """Tính ngày Dương lịch kế tiếp của một sự kiện (hỗ trợ Dương lịch và Âm lịch Việt Nam UTC+7 kèm tháng nhuận)."""
     today = ref_date or today_local()
     parsed = parse_date_flexible(event_date_str)
     if parsed is None:
         return None
 
-    if calendar_type == "lunar" and LunarDate is not None:
-        # event_date lưu theo YYYY-MM-DD (ngày/tháng âm lịch)
+    if calendar_type == "lunar":
+        # event_date lưu theo YYYY-MM-DD (ngày/tháng âm lịch), không lưu cứng ngày Dương tương ứng
         if recurrence == "yearly":
             for yr in (today.year - 1, today.year, today.year + 1):
                 try:
-                    solar = LunarDate(yr, parsed.month, parsed.day).to_solar_date()
+                    solar = lunar_to_solar_vn(parsed.day, parsed.month, yr, is_leap_month=is_leap_month, tz=7.0)
                     if solar >= today:
                         return solar
                 except Exception:
                     continue
             return None
         try:
-            return LunarDate(parsed.year, parsed.month, parsed.day).to_solar_date()
+            return lunar_to_solar_vn(parsed.day, parsed.month, parsed.year, is_leap_month=is_leap_month, tz=7.0)
         except Exception:
             return parsed
 

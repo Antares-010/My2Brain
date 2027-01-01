@@ -175,6 +175,7 @@ class BrainDatabase:
                     effective_date TEXT,
                     updated_at TEXT NOT NULL,
                     deleted_at TEXT,
+                    purge_delete_raw INTEGER NOT NULL DEFAULT 1,
                     FOREIGN KEY (primary_domain) REFERENCES domains(slug) ON UPDATE CASCADE
                 );
 
@@ -210,6 +211,7 @@ class BrainDatabase:
                     event_type TEXT NOT NULL DEFAULT 'reminder',
                     calendar_type TEXT NOT NULL DEFAULT 'solar',
                     event_date TEXT NOT NULL,
+                    is_leap_month INTEGER NOT NULL DEFAULT 0,
                     recurrence TEXT NOT NULL DEFAULT 'none',
                     remind_before_days_json TEXT NOT NULL DEFAULT '[7, 1]',
                     notes TEXT NOT NULL DEFAULT '',
@@ -277,6 +279,13 @@ class BrainDatabase:
                 CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);
                 """
             )
+            # Safe live migrations cho database đã tạo từ trước (0 mất dữ liệu)
+            doc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(documents)").fetchall()}
+            if "purge_delete_raw" not in doc_cols:
+                conn.execute("ALTER TABLE documents ADD COLUMN purge_delete_raw INTEGER NOT NULL DEFAULT 1")
+            ev_cols = {r["name"] for r in conn.execute("PRAGMA table_info(date_events)").fetchall()}
+            if "is_leap_month" not in ev_cols:
+                conn.execute("ALTER TABLE date_events ADD COLUMN is_leap_month INTEGER NOT NULL DEFAULT 0")
 
     def seed_default_domains(self) -> None:
         ts = now_iso(self.cfg.settings.timezone)
@@ -315,7 +324,7 @@ class BrainDatabase:
                 """
                 SELECT d.*,
                        (SELECT COUNT(*) FROM documents doc
-                        WHERE doc.primary_domain = d.slug AND doc.status != 'trash') AS doc_count
+                        WHERE doc.primary_domain = d.slug AND doc.status NOT IN ('trash', 'pending_purge')) AS doc_count
                 FROM domains d
                 ORDER BY d.default_sensitivity DESC, d.is_system DESC, d.slug ASC
                 """
@@ -328,7 +337,7 @@ class BrainDatabase:
                 """
                 SELECT d.*,
                        (SELECT COUNT(*) FROM documents doc
-                        WHERE doc.primary_domain = d.slug AND doc.status != 'trash') AS doc_count
+                        WHERE doc.primary_domain = d.slug AND doc.status NOT IN ('trash', 'pending_purge')) AS doc_count
                 FROM domains d WHERE d.slug = ?
                 """,
                 (slug,),
@@ -451,7 +460,7 @@ class BrainDatabase:
     def find_by_sha256(self, sha256_hex: str) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT id FROM documents WHERE sha256 = ? AND status != 'trash' LIMIT 1",
+                "SELECT id FROM documents WHERE sha256 = ? AND status NOT IN ('trash', 'pending_purge') LIMIT 1",
                 (sha256_hex,),
             ).fetchone()
         return self.get_document(row["id"]) if row else None
@@ -688,24 +697,99 @@ class BrainDatabase:
             conn.execute("UPDATE documents SET markdown_path=? WHERE id=?", (md_rel, doc_id))
         return self.get_document(doc_id)
 
-    def purge_document(self, doc_id: str, delete_raw_file: bool = True) -> bool:
-        """Xóa vĩnh viễn khỏi SQLite, FTS5, Embeddings, Markdown Vault và Raw Archive."""
-        doc = self.get_document(doc_id)
-        if not doc:
-            return False
-        self.vault.delete_files_permanently(
-            doc.get("markdown_path"),
-            doc.get("raw_file_path"),
-            delete_raw=delete_raw_file,
-        )
+    def request_purge_document(self, doc_id: str, delete_raw_file: bool = True) -> bool:
+        """
+        Đánh dấu PENDING_PURGE an toàn (chống dữ liệu ma / Partial Failure):
+        1. Ngay trong 1 transaction SQLite: ẩn hoàn toàn bản ghi, xóa FTS5 + Vector chunks + thực thể con
+           để AI và Dashboard không bao giờ truy vấn ra nữa.
+        2. Background Purge Worker sẽ dọn sạch từng file đĩa (Raw -> Markdown) rồi mới DELETE dòng documents.
+        """
+        ts = now_iso(self.cfg.settings.timezone)
         with self.connect() as conn:
+            row = conn.execute("SELECT id FROM documents WHERE id=?", (doc_id,)).fetchone()
+            if not row:
+                return False
+            conn.execute(
+                "UPDATE documents SET status='pending_purge', purge_delete_raw=?, updated_at=? WHERE id=?",
+                (1 if delete_raw_file else 0, ts, doc_id),
+            )
             conn.execute("DELETE FROM documents_fts WHERE doc_id=?", (doc_id,))
-            conn.execute("DELETE FROM documents WHERE id=?", (doc_id,))
+            conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
+            conn.execute("DELETE FROM date_events WHERE doc_id=?", (doc_id,))
+            conn.execute("DELETE FROM asset_warranties WHERE doc_id=?", (doc_id,))
+            conn.execute("DELETE FROM tasks_goals WHERE doc_id=?", (doc_id,))
+            conn.execute("DELETE FROM preferences WHERE doc_id=?", (doc_id,))
         return True
 
-    def get_document(self, doc_id: str) -> dict[str, Any] | None:
+    def process_pending_purges(self) -> dict[str, int]:
+        """
+        Worker chạy nền dọn tuần tự các mục PENDING_PURGE:
+        File gốc (nếu không còn mục nào dùng chung) -> Markdown Vault -> chỉ khi sạch đĩa mới DELETE SQLite.
+        Nếu lỗi khóa file (file lock), giữ lại trạng thái pending_purge để tự retry ở chu kỳ sau.
+        """
+        purged = 0
+        retrying = 0
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+            rows = conn.execute(
+                "SELECT id, raw_file_path, markdown_path, purge_delete_raw FROM documents WHERE status='pending_purge'"
+            ).fetchall()
+
+        for r in rows:
+            doc_id = r["id"]
+            raw_path = r["raw_file_path"]
+            md_path = r["markdown_path"]
+            should_del_raw = bool(r["purge_delete_raw"])
+
+            # 1. Xóa file gốc trước (kiểm tra không còn doc nào khác tham chiếu cùng raw_file_path)
+            raw_ok = True
+            if should_del_raw and raw_path:
+                with self.connect() as conn:
+                    shared_cnt = conn.execute(
+                        "SELECT COUNT(*) FROM documents WHERE raw_file_path=? AND id != ? AND status != 'pending_purge'",
+                        (raw_path, doc_id),
+                    ).fetchone()[0]
+                if shared_cnt == 0:
+                    raw_ok = self.vault.delete_file_safe(raw_path)
+
+            # 2. Xóa file Markdown trong Vault/Trash
+            md_ok = self.vault.delete_file_safe(md_path)
+
+            # 3. Chỉ khi xóa sạch đĩa mới DELETE khỏi bảng documents (đảm bảo không bao giờ để lại file mồ côi)
+            if raw_ok and md_ok:
+                with self.connect() as conn:
+                    conn.execute("DELETE FROM documents_fts WHERE doc_id=?", (doc_id,))
+                    conn.execute("DELETE FROM documents WHERE id=? AND status='pending_purge'", (doc_id,))
+                purged += 1
+            else:
+                retrying += 1
+
+        return {"purged": purged, "retrying": retrying}
+
+    def purge_document(self, doc_id: str, delete_raw_file: bool = True, run_worker_now: bool = False) -> bool:
+        """API xóa vĩnh viễn: chuyển sang PENDING_PURGE an toàn (có thể chạy worker ngay khi test)."""
+        ok = self.request_purge_document(doc_id, delete_raw_file=delete_raw_file)
+        if ok and run_worker_now:
+            self.process_pending_purges()
+        return ok
+
+    def rebuild_readonly_vault(self) -> dict[str, Any]:
+        """Tái tạo lại toàn bộ thư mục 02_Vault/ (Read-Only Mirror) từ SQLite SSOT."""
+        docs = self.list_documents(limit=5000)
+        res = self.vault.rebuild_readonly_vault(docs)
+        with self.connect() as conn:
+            for doc_id, rel_path in res["paths"].items():
+                conn.execute("UPDATE documents SET markdown_path=? WHERE id=?", (rel_path, doc_id))
+        return {"rebuilt_count": res["rebuilt_count"], "removed_stale": res["removed_stale"]}
+
+    def get_document(self, doc_id: str, include_pending_purge: bool = False) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            if include_pending_purge:
+                row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM documents WHERE id = ? AND status != 'pending_purge'",
+                    (doc_id,),
+                ).fetchone()
             if not row:
                 return None
             return self._hydrate_document(conn, row, include_history=True)
@@ -728,7 +812,7 @@ class BrainDatabase:
             clauses.append("status = ?")
             params.append(status)
         else:
-            clauses.append("status != 'trash'")
+            clauses.append("status NOT IN ('trash', 'pending_purge')")
 
         if domain:
             clauses.append("(primary_domain = ? OR secondary_domains_json LIKE ?)")
@@ -770,6 +854,7 @@ class BrainDatabase:
                 "event_type": r["event_type"],
                 "calendar_type": r["calendar_type"],
                 "event_date": r["event_date"],
+                "is_leap_month": bool(r["is_leap_month"]) if "is_leap_month" in r.keys() else False,
                 "recurrence": r["recurrence"],
                 "remind_before_days": json.loads(r["remind_before_days_json"] or "[7,1]"),
                 "notes": r["notes"],
@@ -888,8 +973,8 @@ class BrainDatabase:
                 continue
             conn.execute(
                 """
-                INSERT INTO date_events (id, doc_id, title, event_type, calendar_type, event_date, recurrence, remind_before_days_json, notes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO date_events (id, doc_id, title, event_type, calendar_type, event_date, is_leap_month, recurrence, remind_before_days_json, notes, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ev.get("id") or f"ev_{uuid.uuid4().hex[:8]}",
@@ -898,6 +983,7 @@ class BrainDatabase:
                     ev.get("event_type", "reminder"),
                     ev.get("calendar_type", "solar"),
                     ev_date.isoformat(),
+                    1 if ev.get("is_leap_month") else 0,
                     ev.get("recurrence", "none"),
                     json.dumps(ev.get("remind_before_days", [7, 1])),
                     ev.get("notes", ""),
@@ -1013,7 +1099,7 @@ class BrainDatabase:
         conn.execute("DELETE FROM documents_fts WHERE doc_id=?", (doc_id,))
         conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
 
-        if row["status"] == "trash":
+        if row["status"] in ("trash", "pending_purge"):
             return
 
         tags_list = json.loads(row["tags_json"] or "[]")
@@ -1073,7 +1159,7 @@ class BrainDatabase:
                         SELECT f.doc_id, bm25(documents_fts) AS rank, d.summary, d.content
                         FROM documents_fts f
                         JOIN documents d ON d.id = f.doc_id
-                        WHERE documents_fts MATCH ? AND d.status != 'trash'
+                        WHERE documents_fts MATCH ? AND d.status NOT IN ('trash', 'pending_purge')
                         ORDER BY rank ASC LIMIT 25
                         """,
                         (fts_query,),
@@ -1091,7 +1177,7 @@ class BrainDatabase:
                 ollama_base_url=self.cfg.settings.ollama_base_url,
                 embed_model=self.cfg.settings.ollama_embed_model,
             )
-            conds = ["d.status != 'trash'"]
+            conds = ["d.status NOT IN ('trash', 'pending_purge')"]
             params: list[Any] = []
             if scope in ("normal", "private"):
                 conds.append("d.sensitivity = ?")
@@ -1139,7 +1225,7 @@ class BrainDatabase:
             results: list[dict[str, Any]] = []
             for did in ordered_ids:
                 row = conn.execute("SELECT * FROM documents WHERE id=?", (did,)).fetchone()
-                if not row or row["status"] == "trash":
+                if not row or row["status"] in ("trash", "pending_purge"):
                     continue
                 if scope in ("normal", "private") and row["sensitivity"] != scope:
                     continue
@@ -1167,29 +1253,37 @@ class BrainDatabase:
             counts = conn.execute(
                 """
                 SELECT
-                    SUM(CASE WHEN status != 'trash' THEN 1 ELSE 0 END) AS total_active,
-                    SUM(CASE WHEN status != 'trash' AND sensitivity = 'private' THEN 1 ELSE 0 END) AS total_private,
-                    SUM(CASE WHEN status != 'trash' AND sensitivity = 'normal' THEN 1 ELSE 0 END) AS total_normal,
+                    SUM(CASE WHEN status NOT IN ('trash', 'pending_purge') THEN 1 ELSE 0 END) AS total_active,
+                    SUM(CASE WHEN status NOT IN ('trash', 'pending_purge') AND sensitivity = 'private' THEN 1 ELSE 0 END) AS total_private,
+                    SUM(CASE WHEN status NOT IN ('trash', 'pending_purge') AND sensitivity = 'normal' THEN 1 ELSE 0 END) AS total_normal,
                     SUM(CASE WHEN status = 'review' THEN 1 ELSE 0 END) AS total_review,
-                    SUM(CASE WHEN status = 'trash' THEN 1 ELSE 0 END) AS total_trash
+                    SUM(CASE WHEN status = 'trash' THEN 1 ELSE 0 END) AS total_trash,
+                    SUM(CASE WHEN status = 'pending_purge' THEN 1 ELSE 0 END) AS total_pending_purge
                 FROM documents
                 """
             ).fetchone()
 
-            # Upcoming events (Solar + Lunar)
+            # Upcoming events (Solar + Lunar VN UTC+7 + leap month)
             ev_rows = conn.execute(
                 f"""
                 SELECT e.*, d.title AS doc_title, d.sensitivity, d.primary_domain
                 FROM date_events e
                 JOIN documents d ON d.id = e.doc_id
-                WHERE d.status != 'trash' {scope_clause}
+                WHERE d.status NOT IN ('trash', 'pending_purge') {scope_clause}
                 """,
                 scope_params,
             ).fetchall()
 
             upcoming_events: list[dict[str, Any]] = []
             for r in ev_rows:
-                nxt = next_occurrence_for_event(r["event_date"], r["calendar_type"], r["recurrence"], today)
+                is_leap = bool(r["is_leap_month"]) if "is_leap_month" in r.keys() else False
+                nxt = next_occurrence_for_event(
+                    r["event_date"],
+                    r["calendar_type"],
+                    r["recurrence"],
+                    today,
+                    is_leap_month=is_leap,
+                )
                 if not nxt:
                     continue
                 days_left = (nxt - today).days
@@ -1202,6 +1296,7 @@ class BrainDatabase:
                             "event_type": r["event_type"],
                             "calendar_type": r["calendar_type"],
                             "original_date": r["event_date"],
+                            "is_leap_month": is_leap,
                             "next_solar_date": nxt.isoformat(),
                             "days_left": days_left,
                             "recurrence": r["recurrence"],
@@ -1217,7 +1312,7 @@ class BrainDatabase:
                 SELECT w.*, d.title AS doc_title, d.sensitivity, d.raw_file_path
                 FROM asset_warranties w
                 JOIN documents d ON d.id = w.doc_id
-                WHERE d.status != 'trash' {scope_clause}
+                WHERE d.status NOT IN ('trash', 'pending_purge') {scope_clause}
                 ORDER BY w.expiry_date ASC
                 """,
                 scope_params,
@@ -1256,7 +1351,7 @@ class BrainDatabase:
                 SELECT t.*, d.sensitivity, d.primary_domain
                 FROM tasks_goals t
                 JOIN documents d ON d.id = t.doc_id
-                WHERE d.status != 'trash' {scope_clause}
+                WHERE d.status NOT IN ('trash', 'pending_purge') {scope_clause}
                 ORDER BY CASE t.status WHEN 'doing' THEN 0 WHEN 'todo' THEN 1 WHEN 'blocked' THEN 2 ELSE 3 END, t.due_date ASC
                 """,
                 scope_params,
@@ -1284,7 +1379,7 @@ class BrainDatabase:
                 SELECT p.*, d.sensitivity
                 FROM preferences p
                 JOIN documents d ON d.id = p.doc_id
-                WHERE d.status != 'trash' {scope_clause}
+                WHERE d.status NOT IN ('trash', 'pending_purge') {scope_clause}
                 ORDER BY p.created_at DESC LIMIT 30
                 """,
                 scope_params,

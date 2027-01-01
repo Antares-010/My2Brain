@@ -28,6 +28,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [digestMin, setDigestMin] = useState(0);
   const [desktopNotif, setDesktopNotif] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [rebuildingVault, setRebuildingVault] = useState(false);
 
   const load = async () => {
     try {
@@ -99,6 +100,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       else onToast(res.last_error || "Telegram Bot chưa chạy — hãy kiểm tra Token & User ID.", true);
     } catch (err: unknown) {
       onToast((err as Error).message, true);
+    }
+  };
+
+  const handleRebuildVault = async () => {
+    setRebuildingVault(true);
+    try {
+      const res = await api.rebuildVault();
+      onToast(`Đã tái tạo ${res.rebuilt_count} file Read-Only trong 02_Vault/ từ SQLite SSOT.`);
+    } catch (err: unknown) {
+      onToast((err as Error).message, true);
+    } finally {
+      setRebuildingVault(false);
     }
   };
 
@@ -247,7 +260,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
           <p style={{ margin: 0, fontSize: 12.5, color: "var(--ink-muted)" }}>
-            Không cần mở port mạng hay thuê server. Khi máy tính ngủ/tắt, Telegram giữ tin nhắn gửi vào bot trong 24 giờ và My2Brain tự kéo về khi máy bật lại.
+            Không cần mở port mạng hay thuê server. Bản tin gửi ra Telegram tự động ẩn chi tiết vùng <strong>Private 🔒</strong> (chỉ báo số lượng mục sắp hạn). Giấy tờ tối mật (CCCD, mật khẩu, sao kê) chỉ nên nạp qua Web App cục bộ vì Telegram Bot không hỗ trợ E2EE.
           </p>
         </section>
 
@@ -297,9 +310,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </section>
 
         <div className="row-between">
-          <span style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-            Thư mục Obsidian Vault: <span className="mono">{settings?.vault_dir}</span>
-          </span>
+          <div className="row">
+            <span style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+              Obsidian Vault (Read-Only Mirror từ SQLite SSOT): <span className="mono">{settings?.vault_dir}</span>
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={rebuildingVault}
+              onClick={handleRebuildVault}
+            >
+              <RefreshCw size={13} /> {rebuildingVault ? "Đang đồng bộ..." : "Tái tạo lại Vault"}
+            </button>
+          </div>
           <button type="submit" className="btn btn-primary" disabled={saving}>
             <Save size={15} /> {saving ? "Đang lưu..." : "Lưu toàn bộ cài đặt"}
           </button>

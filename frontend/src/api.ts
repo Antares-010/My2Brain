@@ -76,7 +76,13 @@ export const api = {
     }),
 
   previewReclassify: (slug: string) =>
-    request<{ domain: DomainItem; suggestions: ReclassifySuggestion[] }>(
+    request<{
+      domain: DomainItem;
+      total_docs_in_db: number;
+      stage1_candidates_scanned: number;
+      stage2_engine: string;
+      suggestions: ReclassifySuggestion[];
+    }>(
       `/api/domains/${encodeURIComponent(slug)}/reclassify-preview`,
       { method: "POST" }
     ),
@@ -182,4 +188,7 @@ export const api = {
 
   restartTelegram: () =>
     request<SystemStatus["telegram"]>("/api/telegram/restart", { method: "POST" }),
+
+  rebuildVault: () =>
+    request<{ rebuilt_count: number; removed_stale: number }>("/api/vault/rebuild", { method: "POST" }),
 };

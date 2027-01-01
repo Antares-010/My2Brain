@@ -334,36 +334,90 @@ class IngestionService:
         )
         return updated
 
-    def preview_reclassify_for_domain(self, target_domain_slug: str) -> list[dict[str, Any]]:
-        """Quét lại dữ liệu hiện có khi người dùng vừa tạo miền mới — trả về danh sách gợi ý để duyệt trước."""
+    def preview_reclassify_for_domain(
+        self,
+        target_domain_slug: str,
+        max_candidates: int = 40,
+    ) -> dict[str, Any]:
+        """
+        Kỹ thuật Lọc 2 tầng (Two-stage Filtering) cho kho dữ liệu lớn (2.000+ mục):
+        - Tầng 1 (Siêu tốc trên toàn bộ DB): Dùng mô tả + ví dụ của miền mới chạy Hybrid Search (FTS5 + Vector cục bộ)
+          để rút gọn toàn kho xuống Top 30–40 ứng viên có khả năng liên quan nhất.
+        - Tầng 2 (Thẩm định chính xác): Chỉ đẩy đúng đám ứng viên đó qua LLM batch (tách riêng làn Private 🔒 Local
+          vs Normal Hybrid) hoặc bộ chấm điểm cục bộ để tạo danh sách đề xuất cho người dùng duyệt.
+        """
         target = self.db.get_domain(target_domain_slug)
         if not target:
-            return []
-        domains = self.db.list_domains()
-        docs = self.db.list_documents(limit=200)
+            return {
+                "total_docs_in_db": 0,
+                "stage1_candidates_scanned": 0,
+                "stage2_engine": "none",
+                "suggestions": [],
+            }
+
+        dash_counts = self.db.get_dashboard_data(scope="all", days_ahead=7)["counts"]
+        total_docs = dash_counts["total_active"]
+
+        # TẦNG 1: Hybrid Search (FTS5 + Vector) trên TOÀN BỘ kho -> lấy Top max_candidates ứng viên
+        query_text = f"{target['name']} {target['ai_description']} {' '.join(target.get('examples', []))}"
+        raw_candidates = self.db.hybrid_search(query_text, scope="all", limit=max_candidates + 10)
+        candidates = [d for d in raw_candidates if d["primary_domain"] != target_domain_slug][:max_candidates]
+
+        if not candidates:
+            return {
+                "total_docs_in_db": total_docs,
+                "stage1_candidates_scanned": 0,
+                "stage2_engine": "stage1-empty",
+                "suggestions": [],
+            }
+
+        # TẦNG 2: Thẩm định tách làn (Private 🔒 ép Local, Normal theo Hybrid-Smart)
+        private_cands = [c for c in candidates if c["sensitivity"] == "private"]
+        normal_cands = [c for c in candidates if c["sensitivity"] != "private"]
+
         suggestions: list[dict[str, Any]] = []
-        for d in docs:
-            if d["primary_domain"] == target_domain_slug:
+        engines_used: list[str] = []
+
+        for group, force_loc in [(normal_cands, target["default_sensitivity"] == "private"), (private_cands, True)]:
+            if not group:
                 continue
-            # Dùng bộ heuristic cục bộ nhanh (hoặc Ollama cho miền đó) để đề xuất không tốn chi phí lớn
-            res = self.ai._heuristic_classify(
-                text=f"{d['title']}\n{d['summary']}\n{d['content'][:1500]}",
-                filename=d.get("original_filename"),
-                domains=domains,
+            verified, engine = self.ai.verify_reclassify_batch(
+                target_domain=target,
+                candidates=group,
+                force_local=force_loc,
             )
-            if res["primary_domain"] == target_domain_slug or target_domain_slug in (res.get("secondary_domains") or []):
-                suggestions.append(
-                    {
-                        "doc_id": d["id"],
-                        "title": d["title"],
-                        "current_domain": d["primary_domain"],
-                        "suggested_domain": target_domain_slug,
-                        "sensitivity": d["sensitivity"],
-                        "confidence": res.get("confidence", 0.75),
-                        "summary": d["summary"][:160],
-                    }
-                )
-        return suggestions
+            engines_used.append(engine)
+            if verified:
+                suggestions.extend(verified)
+            else:
+                # Fallback cục bộ trên đúng tập ứng viên Tầng 1
+                domains = self.db.list_domains()
+                for d in group:
+                    res = self.ai._heuristic_classify(
+                        text=f"{d['title']}\n{d['summary']}\n{d['content'][:1500]}",
+                        filename=d.get("original_filename"),
+                        domains=domains,
+                    )
+                    if res["primary_domain"] == target_domain_slug or target_domain_slug in (res.get("secondary_domains") or []):
+                        suggestions.append(
+                            {
+                                "doc_id": d["id"],
+                                "title": d["title"],
+                                "current_domain": d["primary_domain"],
+                                "suggested_domain": target_domain_slug,
+                                "sensitivity": d["sensitivity"],
+                                "confidence": res.get("confidence", 0.78),
+                                "reason": f"Khớp từ khóa & ngữ nghĩa với miền {target['name']}",
+                                "summary": (d.get("summary") or d.get("content", ""))[:160],
+                            }
+                        )
+
+        return {
+            "total_docs_in_db": total_docs,
+            "stage1_candidates_scanned": len(candidates),
+            "stage2_engine": " + ".join(sorted(set(engines_used))) or "local-heuristic",
+            "suggestions": suggestions,
+        }
 
     def _resolve_pre_sensitivity(
         self,

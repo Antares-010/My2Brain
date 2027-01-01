@@ -165,7 +165,8 @@ class TelegramBotService:
     async def _cmd_today(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update) or not update.message:
             return
-        await update.message.reply_text(build_daily_digest_text(self.db)[:4000])
+        # KHÓA BẢO MẬT: Bản tin gửi ra Telegram luôn include_private=False (không lộ nội dung Private 🔒)
+        await update.message.reply_text(build_daily_digest_text(self.db, include_private=False)[:4000])
 
     async def _cmd_due(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update) or not update.message:
@@ -294,6 +295,15 @@ class TelegramBotService:
             return
         dom = self.db.get_domain(doc["primary_domain"])
         dom_name = dom["name"] if dom else doc["primary_domain"]
+
+        # Kiểm tra dấu hiệu dữ liệu nhạy cảm (CCCD, mật khẩu, sao kê, miền Private...) để cảnh báo vì Telegram không E2EE
+        norm_txt = strip_vietnamese_accents(f"{doc.get('title', '')} {doc.get('content', '')[:600]}".lower())
+        sensitive_signals = ("cccd", "cmnd", "ho chieu", "mat khau", "password", "ma pin", "sao ke", "so tai khoan", "hop dong")
+        looks_sensitive = (
+            (dom and dom.get("default_sensitivity") == "private")
+            or any(sig in norm_txt for sig in sensitive_signals)
+        )
+
         kb = InlineKeyboardMarkup(
             [
                 [
@@ -304,12 +314,17 @@ class TelegramBotService:
             ]
         )
         msg = (
-            f"📥 Đã lưu vào My2Brain\n"
+            f"📥 Đã lưu vào My2Brain (vùng Normal)\n"
             f"• Tiêu đề: {doc['title']}\n"
             f"• Miền: {dom_name} ({doc['primary_domain']})\n"
             f"• Lưu lúc: {doc['ingested_at'][:16].replace('T', ' ')}\n"
             f"• Mốc bắt đầu: {doc.get('effective_date') or doc['ingested_at'][:10]}"
         )
+        if looks_sensitive:
+            msg += (
+                "\n\n⚠️ CẢNH BÁO BẢO MẬT: Nội dung này có dấu hiệu nhạy cảm (CCCD/tài chính/mật khẩu). "
+                "Telegram Bot không có mã hóa đầu cuối (E2EE) — bạn nên xóa tin nhắn trên Telegram và nạp trực tiếp qua Web App cục bộ (vùng Private 🔒)."
+            )
         await update.message.reply_text(msg, reply_markup=kb)
 
     async def _handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

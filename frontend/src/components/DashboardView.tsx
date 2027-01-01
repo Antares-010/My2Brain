@@ -162,7 +162,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       {ev.sensitivity === "private" && <span className="badge badge-private">🔒 Private</span>}
                     </div>
                     <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 3 }}>
-                      {ev.calendar_type === "lunar" ? `Âm lịch ${ev.original_date} → ` : ""}
+                      {ev.calendar_type === "lunar"
+                        ? `Âm lịch VN${ev.is_leap_month ? " (nhuận)" : ""} ${ev.original_date} → `
+                        : ""}
                       Dương lịch <span className="mono">{ev.next_solar_date}</span>
                     </div>
                   </div>

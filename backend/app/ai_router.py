@@ -428,6 +428,7 @@ DỮ LIỆU TRONG BỘ NÃO:
         preferences: list[dict[str, Any]] = []
 
         is_lunar = "am lich" in norm or "ngay gio" in norm
+        is_leap_month = is_lunar and ("nhuan" in norm)
         is_yearly = any(k in norm for k in ["hang nam", "sinh nhat", "ngay gio", "ky niem", "moi nam"])
 
         # Asset / Warranty extraction
@@ -492,6 +493,7 @@ DỮ LIỆU TRONG BỘ NÃO:
                         "event_type": ev_type,
                         "calendar_type": "lunar" if is_lunar else "solar",
                         "event_date": ev_date.isoformat(),
+                        "is_leap_month": is_leap_month,
                         "recurrence": "yearly" if is_yearly else "none",
                         "remind_before_days": [30, 7, 1] if ev_type == "expiry" else [7, 1],
                         "notes": "",
@@ -561,3 +563,81 @@ DỮ LIỆU TRONG BỘ NÃO:
             "tasks_goals": tasks_goals,
             "preferences": preferences,
         }
+
+    def verify_reclassify_batch(
+        self,
+        *,
+        target_domain: dict[str, Any],
+        candidates: list[dict[str, Any]],
+        force_local: bool = False,
+    ) -> tuple[list[dict[str, Any]], str]:
+        """
+        Tầng 2 của Lọc 2 tầng (Two-stage Filtering):
+        Chỉ gửi tối đa Top 40 ứng viên đã được FTS5 + Vector lọc gọn qua LLM (1 request batch gọn nhẹ)
+        để thẩm định xem mục nào thật sự nên chuyển sang target_domain.
+        Tôn trọng tuyệt đối khóa Private 🔒 (nếu có bất kỳ mục Private nào -> force_local=True).
+        """
+        if not candidates:
+            return [], "none"
+
+        has_private = force_local or target_domain["default_sensitivity"] == "private" or any(
+            c.get("sensitivity") == "private" for c in candidates
+        )
+
+        items_text = "\n".join(
+            f"- id: `{c['id']}` | miền hiện tại: `{c['primary_domain']}` | tiêu đề: {c['title']} | tóm tắt: {(c.get('summary') or c.get('content', ''))[:180]}"
+            for c in candidates[:40]
+        )
+        prompt = f"""Bạn đang thẩm định đề xuất phân loại lại dữ liệu cũ cho miền mới trong My2Brain.
+
+MIỀN ĐÍCH MỚI:
+- slug: `{target_domain['slug']}`
+- tên: {target_domain['name']}
+- mô tả: {target_domain['ai_description']}
+- ví dụ: {'; '.join(target_domain.get('examples', [])[:4])}
+
+DANH SÁCH ỨNG VIÊN ĐÃ QUA TẦNG LỌC VECTOR/FTS5 ({len(candidates[:40])} mục):
+{items_text}
+
+Hãy chọn CHỈ những mục thực sự phù hợp nhất với miền đích `{target_domain['slug']}` hơn là miền hiện tại của chúng.
+Trả về JSON duy nhất:
+{{
+  "matches": [
+    {{"doc_id": "...", "confidence": 0.9, "reason": "Lý do ngắn gọn 1 câu"}}
+  ]
+}}
+"""
+        raw: dict[str, Any] | None = None
+        provider = "local-heuristic"
+        if self.can_use_cloud("private" if has_private else "normal", force_local=has_private):
+            raw = self._call_gemini_json(prompt)
+            if raw:
+                provider = f"gemini:{self.cfg.settings.gemini_model}"
+        if raw is None:
+            raw = self._call_ollama_json(prompt)
+            if raw:
+                provider = f"ollama:{self.cfg.settings.ollama_model}"
+
+        if raw and isinstance(raw.get("matches"), list):
+            cand_map = {c["id"]: c for c in candidates}
+            out: list[dict[str, Any]] = []
+            for m in raw["matches"]:
+                did = m.get("doc_id")
+                if did in cand_map:
+                    doc = cand_map[did]
+                    out.append(
+                        {
+                            "doc_id": did,
+                            "title": doc["title"],
+                            "current_domain": doc["primary_domain"],
+                            "suggested_domain": target_domain["slug"],
+                            "sensitivity": doc["sensitivity"],
+                            "confidence": round(float(m.get("confidence", 0.85)), 2),
+                            "reason": str(m.get("reason", "")).strip(),
+                            "summary": (doc.get("summary") or doc.get("content", ""))[:160],
+                        }
+                    )
+            return out, provider
+
+        # Heuristic fallback trên tập ứng viên đã qua tầng 1
+        return [], "local-heuristic"

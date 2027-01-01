@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -141,7 +141,8 @@ def create_app(app_cfg: AppConfig | None = None, enable_background: bool = True)
         dom = db.get_domain(slug)
         if not dom:
             raise HTTPException(status_code=404, detail="Không tìm thấy miền.")
-        return {"domain": dom, "suggestions": ingest.preview_reclassify_for_domain(slug)}
+        result = ingest.preview_reclassify_for_domain(slug)
+        return {"domain": dom, **result}
 
     @app.post("/api/domains/reclassify-apply")
     def reclassify_apply(body: ReclassifyApplyRequest) -> dict[str, Any]:
@@ -259,11 +260,25 @@ def create_app(app_cfg: AppConfig | None = None, enable_background: bool = True)
         return {"restored": True, "doc": doc}
 
     @app.delete("/api/documents/{doc_id}/purge")
-    def purge_document(doc_id: str, delete_raw_file: bool = Query(default=True)) -> dict[str, Any]:
-        ok = db.purge_document(doc_id, delete_raw_file=delete_raw_file)
+    def purge_document(
+        doc_id: str,
+        background_tasks: BackgroundTasks,
+        delete_raw_file: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        ok = db.request_purge_document(doc_id, delete_raw_file=delete_raw_file)
         if not ok:
             raise HTTPException(status_code=404, detail="Không tìm thấy mục lưu trữ này.")
-        return {"purged": True, "doc_id": doc_id}
+        # Đẩy việc xóa file đĩa sang background worker (nếu file bị lock, APScheduler sẽ tự retry sau 60s)
+        background_tasks.add_task(db.process_pending_purges)
+        return {"purged": True, "status": "pending_purge", "doc_id": doc_id}
+
+    @app.post("/api/system/purge-now")
+    def run_purge_worker_now() -> dict[str, int]:
+        return db.process_pending_purges()
+
+    @app.post("/api/vault/rebuild")
+    def rebuild_vault_endpoint() -> dict[str, Any]:
+        return db.rebuild_readonly_vault()
 
     @app.get("/api/documents/{doc_id}/raw")
     def download_raw_file(doc_id: str) -> FileResponse:

@@ -58,9 +58,10 @@ export const DomainsView: React.FC<DomainsViewProps> = ({
   const [cascadeSens, setCascadeSens] = useState(true);
   const [saving, setSaving] = useState(false);
 
-  // Reclassify preview modal
+  // Reclassify preview modal (2-stage filtering)
   const [reclassDomain, setReclassDomain] = useState<DomainItem | null>(null);
   const [suggestions, setSuggestions] = useState<ReclassifySuggestion[]>([]);
+  const [reclassStats, setReclassStats] = useState<{ total: number; scanned: number; engine: string } | null>(null);
   const [selectedDocIds, setSelectedDocIds] = useState<Record<string, boolean>>({});
   const [loadingReclass, setLoadingReclass] = useState(false);
 
@@ -183,9 +184,15 @@ export const DomainsView: React.FC<DomainsViewProps> = ({
     setReclassDomain(d);
     setLoadingReclass(true);
     setSuggestions([]);
+    setReclassStats(null);
     try {
       const res = await api.previewReclassify(d.slug);
       setSuggestions(res.suggestions);
+      setReclassStats({
+        total: res.total_docs_in_db,
+        scanned: res.stage1_candidates_scanned,
+        engine: res.stage2_engine,
+      });
       const initialSel: Record<string, boolean> = {};
       for (const s of res.suggestions) initialSel[s.doc_id] = true;
       setSelectedDocIds(initialSel);
@@ -676,8 +683,15 @@ export const DomainsView: React.FC<DomainsViewProps> = ({
             </div>
 
             <div className="drawer-body stack-sm">
+              {reclassStats && (
+                <div style={{ fontSize: 12, color: "var(--ink-secondary)", padding: "8px 10px", background: "var(--bg-canvas)", borderRadius: 6 }}>
+                  Lọc 2 tầng: quét nhanh toàn kho <strong>{reclassStats.total}</strong> mục → rút gọn{" "}
+                  <strong>{reclassStats.scanned}</strong> ứng viên (FTS5 + Vector) → thẩm định bằng{" "}
+                  <span className="mono">{reclassStats.engine}</span>.
+                </div>
+              )}
               {loadingReclass ? (
-                <div className="empty-state">Đang quét kho lưu trữ...</div>
+                <div className="empty-state">Đang chạy lọc 2 tầng trên kho lưu trữ...</div>
               ) : suggestions.length === 0 ? (
                 <div className="empty-state">Không tìm thấy mục cũ nào phù hợp hơn với miền này.</div>
               ) : (
@@ -697,6 +711,9 @@ export const DomainsView: React.FC<DomainsViewProps> = ({
                           Đang ở: <span className="mono">{s.current_domain}</span> → Đề xuất:{" "}
                           <span className="mono">{s.suggested_domain}</span>
                         </div>
+                        {s.reason && (
+                          <div style={{ fontSize: 12, color: "var(--accent)", marginTop: 3 }}>{s.reason}</div>
+                        )}
                       </div>
                     </div>
                   </label>

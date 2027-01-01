@@ -337,6 +337,7 @@ export const DocumentDrawer: React.FC<DocumentDrawerProps> = ({
                           event_type: "reminder",
                           calendar_type: "solar",
                           event_date: effectiveDate || new Date().toISOString().slice(0, 10),
+                          is_leap_month: false,
                           recurrence: "none",
                           remind_before_days: [7, 1],
                           notes: "",
@@ -376,14 +377,34 @@ export const DocumentDrawer: React.FC<DocumentDrawerProps> = ({
                         onChange={(e) =>
                           setDateEvents((arr) =>
                             arr.map((x, idx) =>
-                              idx === i ? { ...x, calendar_type: e.target.value as "solar" | "lunar" } : x
+                              idx === i
+                                ? {
+                                    ...x,
+                                    calendar_type: e.target.value as "solar" | "lunar",
+                                    is_leap_month: e.target.value === "lunar" ? !!x.is_leap_month : false,
+                                  }
+                                : x
                             )
                           )
                         }
                       >
                         <option value="solar">Dương</option>
-                        <option value="lunar">Âm lịch</option>
+                        <option value="lunar">Âm lịch (VN)</option>
                       </select>
+                      {ev.calendar_type === "lunar" && (
+                        <label className="row" style={{ gap: 4, fontSize: 12, whiteSpace: "nowrap" }}>
+                          <input
+                            type="checkbox"
+                            checked={!!ev.is_leap_month}
+                            onChange={(e) =>
+                              setDateEvents((arr) =>
+                                arr.map((x, idx) => (idx === i ? { ...x, is_leap_month: e.target.checked } : x))
+                              )
+                            }
+                          />
+                          <span>Nhuận</span>
+                        </label>
+                      )}
                       <select
                         className="select"
                         style={{ width: 105 }}
